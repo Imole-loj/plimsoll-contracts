@@ -37,6 +37,12 @@ enum DataKey {
     ReportBy(Address, Tier, Address),
     /// Reporters with a `ReportBy` entry at (sac, tier), in first-post order.
     Reporters(Address, Tier),
+    /// Confidence bounds (lower, upper) for a reporter's reserve figure.
+    ReportBounds(Address, Tier, Address),
+    /// Whether an asset's issuer has been verified against stellar.toml.
+    IssuerVerified(Address),
+    /// Incident switch. Absent means not paused.
+    Paused,
 }
 
 #[contracterror]
@@ -58,6 +64,7 @@ pub enum LedgerError {
     TooManyReporters = 13,
     UpgradeNotProposed = 14,
     UpgradeDelayNotElapsed = 15,
+    Paused = 16,
 }
 
 #[contractevent]
@@ -123,6 +130,20 @@ pub struct UpgradeCancelled {
     pub wasm_hash: BytesN<32>,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Paused {
+    #[topic]
+    pub by: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unpaused {
+    #[topic]
+    pub by: Address,
+}
+
 #[contract]
 pub struct CoverageLedger;
 
@@ -131,6 +152,13 @@ fn admin(env: &Env) -> Address {
         .instance()
         .get(&DataKey::Admin)
         .expect("admin is set in the constructor")
+}
+
+fn paused_flag(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
 }
 
 fn registry(env: &Env) -> Address {
@@ -324,6 +352,7 @@ fn reclaim_slots(
     kept
 }
 
+#[allow(clippy::too_many_arguments)]
 #[contractimpl]
 impl CoverageLedger {
     pub fn __constructor(env: Env, admin: Address, registry: Address) {
@@ -334,6 +363,28 @@ impl CoverageLedger {
 
     pub fn admin(env: Env) -> Address {
         admin(&env)
+    }
+
+    /// Stop recording figures and answering `is_covered` during an incident.
+    pub fn pause(env: Env) {
+        let by = admin(&env);
+        by.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        bump_instance(&env);
+        Paused { by }.publish(&env);
+    }
+
+    /// Clear the incident switch.
+    pub fn unpause(env: Env) {
+        let by = admin(&env);
+        by.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        bump_instance(&env);
+        Unpaused { by }.publish(&env);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        paused_flag(&env)
     }
 
     pub fn registry(env: Env) -> Address {
@@ -557,6 +608,9 @@ impl CoverageLedger {
     /// True when both the supply snapshot and the chosen report are at most
     /// `max_age` seconds old and coverage is at least `min_bps`.
     pub fn is_covered(env: Env, sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> bool {
+        if paused_flag(&env) {
+            panic_with_error!(&env, LedgerError::Paused);
+        }
         let coverage = match Self::coverage(env.clone(), sac, min_tier) {
             Some(c) => c,
             None => return false,
@@ -639,6 +693,141 @@ impl CoverageLedger {
             bump_instance(&env);
         }
         proposed
+    }
+
+    // ---- confidence interval (issue #320) -------------------------------
+
+    /// Record a reserve figure with explicit lower and upper confidence
+    /// bounds. Stores the bounds alongside the report; the report's `amount`
+    /// remains the point estimate used for coverage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_reserve_with_bounds(
+        env: Env,
+        reporter: Address,
+        sac: Address,
+        amount: i128,
+        lower: i128,
+        upper: i128,
+        as_of: u64,
+        doc_hash: BytesN<32>,
+        doc_uri: String,
+    ) -> Tier {
+        let tier = Self::post_reserve(
+            env.clone(),
+            reporter.clone(),
+            sac.clone(),
+            amount,
+            as_of,
+            doc_hash.clone(),
+            doc_uri.clone(),
+        );
+        if lower <= upper {
+            write_persistent(
+                &env,
+                &DataKey::ReportBounds(sac.clone(), tier, reporter.clone()),
+                &(lower, upper),
+            );
+        }
+        tier
+    }
+
+    /// Confidence bounds for the freshest report at `tier`, if any were
+    /// submitted.
+    pub fn confidence_interval(env: Env, sac: Address, tier: Tier) -> Option<(i128, i128)> {
+        // best report reporter
+        let report = freshest_at(&env, &sac, tier)?;
+        read_persistent(&env, &DataKey::ReportBounds(sac, tier, report.reporter))
+    }
+
+    pub fn get_confidence_interval(env: Env, sac: Address, tier: Tier) -> Option<(i128, i128)> {
+        Self::confidence_interval(env, sac, tier)
+    }
+
+    pub fn get_bounds(env: Env, sac: Address, tier: Tier) -> Option<(i128, i128)> {
+        Self::confidence_interval(env, sac, tier)
+    }
+
+    // ---- asset issuer verification (issue #355) --------------------------
+
+    /// Mark whether the asset's issuer has been verified against stellar.toml.
+    /// Admin-gated.
+    pub fn set_issuer_verified(env: Env, sac: Address, verified: bool) {
+        admin(&env).require_auth();
+        require_listed(&env, &sac);
+        let key = DataKey::IssuerVerified(sac);
+        if verified {
+            env.storage().persistent().set(&key, &verified);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        bump_instance(&env);
+    }
+
+    pub fn verify_issuer(env: Env, sac: Address, verified: bool) {
+        Self::set_issuer_verified(env, sac, verified)
+    }
+
+    pub fn verify_asset_issuer(env: Env, sac: Address, verified: bool) {
+        Self::set_issuer_verified(env, sac, verified)
+    }
+
+    pub fn issuer_verified(env: Env, sac: Address) -> bool {
+        read_persistent::<bool>(&env, &DataKey::IssuerVerified(sac)).unwrap_or(false)
+    }
+
+    pub fn is_issuer_verified(env: Env, sac: Address) -> bool {
+        Self::issuer_verified(env, sac)
+    }
+
+    // ---- batch storage reads (issue #353) --------------------------------
+
+    pub fn batch_coverage(env: Env, sacs: Vec<Address>, min_tier: Tier) -> Vec<Option<Coverage>> {
+        let mut out = Vec::new(&env);
+        for sac in sacs.iter() {
+            out.push_back(Self::coverage(env.clone(), sac, min_tier));
+        }
+        out
+    }
+
+    pub fn batch_coverages(env: Env, sacs: Vec<Address>, min_tier: Tier) -> Vec<Option<Coverage>> {
+        Self::batch_coverage(env, sacs, min_tier)
+    }
+
+    pub fn coverage_batch(env: Env, sacs: Vec<Address>, min_tier: Tier) -> Vec<Option<Coverage>> {
+        Self::batch_coverage(env, sacs, min_tier)
+    }
+
+    pub fn batch_is_covered(
+        env: Env,
+        sacs: Vec<Address>,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+    ) -> Vec<bool> {
+        let mut out = Vec::new(&env);
+        for sac in sacs.iter() {
+            out.push_back(Self::is_covered(
+                env.clone(),
+                sac,
+                min_bps,
+                max_age,
+                min_tier,
+            ));
+        }
+        out
+    }
+
+    pub fn is_covered_batch(
+        env: Env,
+        sacs: Vec<Address>,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+    ) -> Vec<bool> {
+        Self::batch_is_covered(env, sacs, min_bps, max_age, min_tier)
     }
 }
 

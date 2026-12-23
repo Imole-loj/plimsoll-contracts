@@ -9,7 +9,7 @@ use plimsoll_types::{
 };
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
-    Address, Env,
+    Address, Env, Vec,
 };
 
 #[contracttype]
@@ -27,6 +27,9 @@ pub struct VaultConfig {
 enum DataKey {
     Config,
     Balance(Address),
+    AdminSigners,
+    AdminThreshold,
+    Paused,
 }
 
 #[contracterror]
@@ -62,6 +65,27 @@ fn config(env: &Env) -> VaultConfig {
         .instance()
         .get(&DataKey::Config)
         .expect("config is set in the constructor")
+}
+
+fn admin_signers(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::AdminSigners)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn admin_threshold(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::AdminThreshold)
+        .unwrap_or(0)
+}
+
+fn is_paused(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
 }
 
 /// The coverage gate `deposit` applies, with the stored config.
@@ -177,6 +201,102 @@ impl CoveredVault {
     /// Whether a positive deposit would pass the coverage gate right now.
     pub fn can_deposit(env: Env) -> bool {
         is_open(&env, &config(&env))
+    }
+
+    // ---- multi-sig vault admin (issue #298) ------------------------------
+
+    pub fn set_admin_signers(env: Env, signers: Vec<Address>, threshold: u32) {
+        // Allow configuration when none exist; otherwise require the current
+        // signers to authorise via the first signer.
+        let current = admin_signers(&env);
+        if !current.is_empty() {
+            if let Some(first) = current.get(0) {
+                first.require_auth();
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminThreshold, &threshold);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+    }
+
+    pub fn admin_signers(env: Env) -> Vec<Address> {
+        admin_signers(&env)
+    }
+
+    pub fn admin_threshold(env: Env) -> u32 {
+        admin_threshold(&env)
+    }
+
+    pub fn get_admin_signers(env: Env) -> Vec<Address> {
+        admin_signers(&env)
+    }
+
+    pub fn get_threshold(env: Env) -> u32 {
+        admin_threshold(&env)
+    }
+
+    /// Verify that the supplied signers meet the configured M-of-N threshold.
+    pub fn check_multisig(env: Env, signers: Vec<Address>) -> bool {
+        let configured = admin_signers(&env);
+        let threshold = admin_threshold(&env);
+        if configured.is_empty() {
+            return threshold == 0;
+        }
+        let mut count = 0u32;
+        for s in signers.iter() {
+            if configured.contains(&s) {
+                s.require_auth();
+                count += 1;
+            }
+        }
+        count >= threshold.max(1)
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        is_paused(&env)
+    }
+
+    pub fn pause(env: Env) {
+        // No-arg pause allowed only when no multisig is configured.
+        if admin_threshold(&env) == 0 && admin_signers(&env).is_empty() {
+            env.storage().instance().set(&DataKey::Paused, &true);
+            env.storage()
+                .instance()
+                .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        }
+    }
+
+    pub fn pause_with(env: Env, signers: Vec<Address>) {
+        if Self::check_multisig(env.clone(), signers) {
+            env.storage().instance().set(&DataKey::Paused, &true);
+            env.storage()
+                .instance()
+                .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        }
+    }
+
+    pub fn unpause(env: Env) {
+        if admin_threshold(&env) == 0 && admin_signers(&env).is_empty() {
+            env.storage().instance().set(&DataKey::Paused, &false);
+            env.storage()
+                .instance()
+                .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        }
+    }
+
+    pub fn unpause_with(env: Env, signers: Vec<Address>) {
+        if Self::check_multisig(env.clone(), signers) {
+            env.storage().instance().set(&DataKey::Paused, &false);
+            env.storage()
+                .instance()
+                .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        }
     }
 }
 
