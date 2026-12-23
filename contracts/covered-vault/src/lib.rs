@@ -75,11 +75,17 @@ fn admin_signers(env: &Env) -> Vec<Address> {
 }
 
 fn admin_threshold(env: &Env) -> u32 {
-    env.storage().instance().get(&DataKey::AdminThreshold).unwrap_or(0)
+    env.storage()
+        .instance()
+        .get(&DataKey::AdminThreshold)
+        .unwrap_or(0)
 }
 
 fn is_paused(env: &Env) -> bool {
-    env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    env.storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false)
 }
 
 /// The coverage gate `deposit` applies, with the stored config.
@@ -208,10 +214,9 @@ impl CoveredVault {
                 first.require_auth();
             }
         }
-        for s in signers.iter() {
-            // ensure unique? skip
-        }
-        env.storage().instance().set(&DataKey::AdminSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminSigners, &signers);
         env.storage()
             .instance()
             .set(&DataKey::AdminThreshold, &threshold);
