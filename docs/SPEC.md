@@ -1101,3 +1101,85 @@ errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 - On-chain dispute of supply figures. Watchers recompute off-chain; disputes
   are tracked as an open issue.
 - Zero-knowledge proof of individual holder inclusion.
+
+## Reserve quality weighting, key rotation, and vault accounting
+
+These rules extend the `coverage-ledger`, `reporter-registry`, and
+`covered-vault` behavior above.
+
+### Weighted reserve coverage (issue #311)
+
+The ledger continues to select the freshest counting report at the strongest
+eligible tier. Before calculating coverage, it discounts that report by a
+fixed quality weight:
+
+| Tier | Weight |
+| --- | ---: |
+| `Transcribed` | 5,000 bps (50%) |
+| `IssuerSigned` | 7,500 bps (75%) |
+| `AuditorSigned` | 10,000 bps (100%) |
+
+`weighted_reserves = report.amount * tier_weight_bps / 10_000`, rounded down.
+`Coverage.bps` uses `weighted_reserves`; `Coverage.reserves` returns that
+weighted amount. The original, undiscounted figure remains available through
+`get_report` and `get_reports`. The same weighting applies to live coverage,
+historical coverage, coverage status, and every `is_covered` query. The
+weights are protocol constants and do not require an admin transaction.
+
+### Reporter signing-key rotation (issue #309)
+
+`rotate_reporter_key(old_reporter, new_reporter)` requires authorization from
+both addresses. It rejects identical addresses, an unregistered/retired old
+key, or a new address that is already registered. The new key takes the old
+key's role, name, metadata, display name, expiry, and tracked stake. The old
+registration remains stored as a retired historical identity, but is removed
+from the active reporter index and cannot post new supply snapshots or reserve
+reports. Its existing report records are not rewritten or deleted: registry
+role lookups continue to recognize them for coverage and report-history reads.
+`is_current_key(reporter)` distinguishes a current signing key from a retired
+historical identity.
+
+| Function | Auth | Returns | Errors | Event |
+| --- | --- | --- | --- | --- |
+| `rotate_reporter_key(old_reporter: Address, new_reporter: Address)` | old and new reporters | `()` | `InvalidKeyRotation` | `reporter_key_rotated {old_reporter} new_reporter` |
+| `is_current_key(reporter: Address)` | — | `bool` | — | — |
+
+The coverage ledger checks `is_current_key` before accepting a new post. A
+retired key's previously stored reports continue to count while its role and
+report remain valid.
+
+### Vault reconciliation and reserve-overflow stake (issues #310 and #301)
+
+The vault tracks total depositor liabilities and previously staked overflow.
+Pending withdrawals remain liabilities until executed. `reconciliation()`
+returns `BalanceReconciliation { liabilities, overflow_staked, expected,
+actual, difference }`, where `expected = liabilities + overflow_staked`,
+`actual` is the configured SAC balance held by the vault, and
+`difference = actual - expected`. A positive difference is unallocated
+surplus; a negative difference is a deficit. The query is read-only.
+
+The vault admin configures an overflow-stake target with
+`configure_overflow_stake(registry, reporter)`. The registry admin must first
+trust the vault as a stake source with `set_trusted_stake_source(vault, true)`.
+The registry stake asset must equal the vault asset, and the target reporter
+must be registered.
+
+`top_up_stake_from_overflow()` is permissionless and credits all positive
+surplus to the configured reporter's tracked stake through
+`top_up_stake_from_vault`; it records the amount in `overflow_staked`, leaving
+the tokens in the vault as collateral. The vault also runs this operation
+after each successful deposit when a stake target is configured. A deficit is
+never treated as overflow. With no target configured, the automatic deposit
+path does not sweep; a direct call fails with `StakeTargetNotConfigured`.
+
+| Function | Auth | Returns | Errors | Event |
+| --- | --- | --- | --- | --- |
+| `set_trusted_stake_source(source: Address, trusted: bool)` | registry admin | `()` | — | `stake_source_set {source} trusted` |
+| `top_up_stake_from_vault(reporter: Address, amount: i128)` | trusted vault caller | `i128` new stake | `ReporterNotFound`, `InvalidStakeAmount`, `UntrustedStakeSource` | `stake_changed {reporter} old_stake, new_stake` |
+| `configure_overflow_stake(registry: Address, reporter: Address)` | vault admin | `()` | `InvalidStakeTarget` | — |
+| `reconciliation()` | — | `BalanceReconciliation` | — | — |
+| `top_up_stake_from_overflow()` | — | `i128` credited amount | `StakeTargetNotConfigured` | registry `stake_changed` event when amount is positive |
+
+`InvalidKeyRotation = 10` and `UntrustedStakeSource = 11` are appended to
+`RegistryError`. `InvalidStakeTarget = 7` and
+`StakeTargetNotConfigured = 8` are appended to `VaultError`.

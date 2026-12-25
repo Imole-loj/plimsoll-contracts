@@ -331,6 +331,18 @@ entry without a separate event; treat `reporter_revoked` as clearing it.
 | topic 0 | `reporter_revoked` | `Symbol` |
 | topic 1 | `reporter` | `Address` (account) |
 
+### `reporter_key_rotated`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `reporter_key_rotated` | `Symbol` |
+| topic 1 | `old_reporter` | `Address` (account) |
+| data | `new_reporter` | `Address` (account) |
+
+Raised after the new key inherits the reporter's active registry state. The
+old key remains as a retired historical identity so reserve-report records
+already posted under it remain queryable, but it cannot submit new reports.
+
 ### `stake_changed`
 
 | | Name | Type |
@@ -344,15 +356,24 @@ Raised by `top_up_stake` and `reduce_stake` whenever a reporter's tracked stake
 is updated, and by `revoke` (with `new_stake = 0`) if the revoked reporter held
 a positive tracked stake.
 
+### `stake_source_set`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `stake_source_set` | `Symbol` |
+| topic 1 | `source` | `Address` (contract) |
+| data | `trusted` | `bool` |
+
+Raised by the registry admin when a contract is enabled or disabled as a source
+of overflow-backed stake updates.
+
 No data map. Revocation does not delete the reports a reporter already posted,
 but from that transaction on the coverage ledger stops counting them:
 `coverage`, `is_covered`, `get_report` and `get_reports` skip an auditor or
 transcriber report whose reporter no longer holds the matching role (see
-SPEC.md). No `reserve_posted` or other ledger event is raised for this; a
-reader that wants to mirror `coverage` should do the same as the contract and
-treat the reporter's reports as inactive from this event until a later
-`reporter_set` gives the role back. The indexer leaves the history in place. No
-testnet example: nothing has been revoked on the demo deployment.
+SPEC.md). A key rotation is distinct from revocation: it retains the retired
+key's role for previously posted reports while preventing further posts from
+that key. The indexer leaves the history in place. No testnet example.
 
 ### `max_reporters_set`
 
