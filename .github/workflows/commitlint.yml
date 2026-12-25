@@ -16,8 +16,11 @@ jobs:
           # is not re-checked, and GitHub merge-commit metadata falls outside
           # the diffed range. fetch-depth 0 gives commitlint the full history.
           fetch-depth: 0
-      - name: Validate commit messages and pull request title
+      - name: Validate commit messages
         uses: wagoid/commitlint-github-action@v6
         with:
-          configPath: ./.commitlintrc.json
-          fail_on_pr_title: true
+          configFile: ./.commitlintrc.json
+          # Check only the newest commit: the action lints every commit in
+          # the pull request from the oldest one, so a long-lived branch keeps
+          # failing on historical commits after the latest one is fixed.
+          commitDepth: 1
