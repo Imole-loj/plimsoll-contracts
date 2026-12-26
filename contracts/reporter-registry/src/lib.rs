@@ -2,6 +2,8 @@
 //! supply snapshots to the coverage ledger, and in which role.
 #![no_std]
 
+mod pointer;
+
 use plimsoll_types::{
     PendingReporter, PendingUpgrade, RegistryRole, ReporterEntry, ReporterInfo, ReporterMetadata,
     Role, DEFAULT_MAX_REPORTERS_PER_ASSET, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD,
@@ -413,6 +415,9 @@ fn deregister_one(env: &Env, reporter: Address) {
     env.storage()
         .persistent()
         .remove(&DataKey::MetadataHash(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&(soroban_sdk::symbol_short!("contact"), reporter.clone()));
     let stake_key = DataKey::Stake(reporter.clone());
     if let Some(old_stake) = env.storage().persistent().get::<_, i128>(&stake_key) {
         env.storage().persistent().remove(&stake_key);
@@ -546,6 +551,40 @@ fn write_reporter(env: &Env, reporter: &Address, role: Role, name: &String) {
 
 #[contractimpl]
 impl ReporterRegistry {
+    /// Publish an indirect contact link. Empty input removes the pointer.
+    pub fn set_contact(env: Env, reporter: Address, uri: String) {
+        reporter.require_auth();
+        require_registered(&env, &reporter);
+        if uri.len() > MAX_WEBSITE_URI_LEN {
+            panic_with_error!(&env, RegistryError::InvalidMetadata);
+        }
+        let mut bytes = [0u8; MAX_WEBSITE_URI_LEN as usize];
+        let value = &mut bytes[..uri.len() as usize];
+        uri.copy_into_slice(value);
+        if !pointer::valid(value) {
+            panic_with_error!(&env, RegistryError::InvalidMetadata);
+        }
+        bump_instance(&env);
+        let key = (soroban_sdk::symbol_short!("contact"), reporter);
+        let storage = env.storage().persistent();
+        if uri.is_empty() {
+            storage.remove(&key);
+        } else {
+            storage.set(&key, &uri);
+            storage.extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+    }
+
+    /// The caller must treat the returned URI as untrusted.
+    pub fn contact(env: Env, reporter: Address) -> Option<String> {
+        Self::get_reporter(env.clone(), reporter.clone())?;
+        let key = (soroban_sdk::symbol_short!("contact"), reporter);
+        let storage = env.storage().persistent();
+        let uri = storage.get(&key)?;
+        storage.extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        Some(uri)
+    }
+
     /// Initialises the registry with `admin` as the sole administrator.
     ///
     /// # Arguments

@@ -3,6 +3,8 @@
 //! withdrawals require a secondary approver, regardless of coverage status.
 #![no_std]
 
+mod health;
+
 use plimsoll_types::{
     coverage_bps, CoverageLedgerClient, Tier, WithdrawalRequest, INSTANCE_EXTEND_TO,
     INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
@@ -254,6 +256,29 @@ fn set_balance(env: &Env, who: &Address, amount: i128) {
 
 #[contractimpl]
 impl CoveredVault {
+    /// Informational only. The gate still evaluates its own policy.
+    pub fn health_score(env: Env) -> Option<u32> {
+        let cfg = config(&env);
+        let coverage =
+            CoverageLedgerClient::new(&env, &cfg.ledger).coverage(&cfg.asset, &cfg.min_tier)?;
+        if coverage.supply <= 0 || coverage.reserves < 0 {
+            return None;
+        }
+        let quality = match coverage.tier {
+            Tier::AuditorSigned => 100,
+            Tier::IssuerSigned => 80,
+            Tier::Transcribed => 60,
+        };
+        health::score(
+            env.ledger().timestamp(),
+            cfg.max_age,
+            coverage.supply_timestamp,
+            coverage.report_as_of,
+            coverage.bps,
+            quality,
+        )
+    }
+
     /// Initialises the vault.
     ///
     /// # Arguments

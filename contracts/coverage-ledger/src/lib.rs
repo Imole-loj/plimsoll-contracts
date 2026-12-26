@@ -3,6 +3,8 @@
 //! contract that asks.
 #![no_std]
 
+mod pagination;
+
 use plimsoll_types::PROTOCOL_VERSION;
 use plimsoll_types::{
     attestation::encode_coverage_attestation, coverage_bps, coverage_bps as compute_bps,
@@ -1003,6 +1005,38 @@ fn latest_for(env: &Env, sac: &Address, reporter: &Address) -> Option<ReserveRep
 
 #[contractimpl]
 impl CoverageLedger {
+    /// The cursor addresses a distinct reporter within an asset, not a result
+    /// row. Expired reports therefore cannot trap a caller on an empty page.
+    pub fn report_page(
+        env: Env,
+        cursor: Option<(u32, u32)>,
+        limit: u32,
+    ) -> (Vec<ReserveReport>, Option<(u32, u32)>) {
+        let mut page = Vec::new(&env);
+        let index = assets(&env);
+        let next = pagination::scan(
+            index.len(),
+            cursor,
+            limit,
+            MAX_PAIRS_PER_CALL,
+            |i| {
+                // scan only requests indices below this immutable vector's length.
+                let asset = index.get_unchecked(i);
+                let group = asset_reporters(&env, &asset);
+                let size = group.len();
+                ((asset, group), size)
+            },
+            |(asset, group), i| {
+                if let Some(reporter) = group.get(i) {
+                    if let Some(report) = latest_for(&env, asset, &reporter) {
+                        page.push_back(report);
+                    }
+                }
+            },
+        );
+        (page, next)
+    }
+
     /// Initialises the ledger with `admin` as administrator and `registry` as
     /// the reporter-registry used to validate reporter roles.
     ///

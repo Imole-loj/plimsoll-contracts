@@ -1602,3 +1602,32 @@ fn revoke_clears_the_metadata_hash() {
     client.revoke(&who);
     assert_eq!(client.get_reporter_metadata_hash(&who), None);
 }
+
+#[test]
+fn reporter_contact_clears_on_request_and_revocation() {
+    let (env, _admin, client) = setup();
+    let who = Address::generate(&env);
+    let link = String::from_str(&env, "https://example.org/contact");
+    assert_eq!(
+        client.try_set_contact(&who, &link),
+        Err(Ok(RegistryError::ReporterNotFound.into()))
+    );
+    client.set_reporter(&who, &Role::Auditor, &String::from_str(&env, "a"));
+    client.set_contact(&who, &link);
+    assert_eq!(client.contact(&who), Some(link.clone()));
+    for invalid in [
+        String::from_str(&env, "https://"),
+        String::from_bytes(&env, &[b'x'; 257]),
+    ] {
+        assert_eq!(
+            client.try_set_contact(&who, &invalid),
+            Err(Ok(RegistryError::InvalidMetadata.into()))
+        );
+        assert_eq!(client.contact(&who), Some(link.clone()));
+    }
+    client.set_contact(&who, &String::from_str(&env, ""));
+    assert_eq!(client.contact(&who), None);
+    client.set_contact(&who, &link);
+    client.revoke(&who);
+    assert_eq!(client.contact(&who), None);
+}
